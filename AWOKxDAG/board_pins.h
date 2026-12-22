@@ -1,7 +1,8 @@
 #pragma once
 
 // Explicit board profiles; reject mismatched silicon before touching GPIOs.
-#if (defined(AWOK_DUAL_C5_TOUCH) + defined(AWOK_DUAL_C5_MINI) + \
+#if (defined(AWOK_DUAL_C5_TOUCH) + defined(PANCAKE_C5) + \
+     defined(AWOK_DUAL_C5_MINI) + \
      defined(AWOK_NM_CYD_C5) + \
      defined(AWOK_CYD_2432S028) + defined(AWOK_HALEHOUND_E32R28T) + \
      defined(AWOK_HALEHOUND_E32R35T) + defined(AWOK_HALEHOUND_NM_RF_HAT) + \
@@ -16,8 +17,11 @@
      defined(AWOK_DUAL_ESP32_MINI_BRIDGE_V1) + \
      defined(AWOK_DUAL_ESP32_MINI_BRIDGE_V2) + \
      defined(AWOK_DUAL_ESP32_MINI_BRIDGE_V3) + \
-     defined(AWOK_CARDPUTER_V11)) != 1
+     defined(AWOK_CARDPUTER_V11) + defined(AWOK_CARDPUTER_ADV)) != 1
 #error "Select exactly one AWOK board profile"
+#endif
+#if defined(AWOK_CARDPUTER_V11) || defined(AWOK_CARDPUTER_ADV)
+#define AWOK_CARDPUTER
 #endif
 #if defined(AWOK_NM_CYD_C5)
 // NM-CYD-C5 uses the same 240x320 UI as Touch, but its panel controller is
@@ -52,9 +56,17 @@
     defined(AWOK_DUAL_ESP32_MINI_BRIDGE_V3)
 #define AWOK_HEADLESS
 #endif
-#if defined(AWOK_CARDPUTER_V11) || defined(AWOK_DUAL_C5_MINI) || defined(AWOK_DUAL_ESP32_MINI_V1) || \
+#if defined(AWOK_CARDPUTER) || defined(AWOK_DUAL_C5_MINI) || defined(AWOK_DUAL_ESP32_MINI_V1) || \
     defined(AWOK_DUAL_ESP32_MINI_V2) || defined(AWOK_DUAL_ESP32_MINI_V3)
 #define AWOK_MINI_DISPLAY
+#endif
+// Pancake C5: a generic ESP32-C5-DevKitC board (NOT an AWOK board) with an
+// ST7796 320x480 panel rendered natively (the 240x320 UI is scaled to it via
+// scaleX/scaleY), plus an FT6336 capacitive touch controller on I2C (no
+// resistive XPT2046 chip).
+#if defined(PANCAKE_C5)
+#define PANCAKE_DISPLAY
+#define PANCAKE_CAP_TOUCH
 #endif
 #if defined(AWOK_DUAL_ESP32_MINI_V1) || defined(AWOK_DUAL_ESP32_MINI_V2) || \
     defined(AWOK_DUAL_ESP32_MINI_V3) || \
@@ -63,10 +75,10 @@
     defined(AWOK_DUAL_ESP32_MINI_BRIDGE_V3)
 #define AWOK_CLASSIC_MINI_WIRING
 #endif
-#if defined(AWOK_CARDPUTER_V11)
+#if defined(AWOK_CARDPUTER)
 #define AWOK_CLASSIC_ESP32  // existing 2.4 GHz / low-memory feature paths
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
-#error "Cardputer v1.1 requires ESP32-S3"
+#error "Cardputer profiles require ESP32-S3"
 #endif
 #elif defined(AWOK_CLASSIC_CYD) || \
     defined(AWOK_DUAL_ESP32_TOUCH_V1) || defined(AWOK_DUAL_ESP32_TOUCH_V2) || \
@@ -89,8 +101,10 @@
 #endif
 
 namespace AwokPins {
-#ifdef AWOK_CARDPUTER_V11
-// M5Stack Cardputer v1.1 pin map. The screen uses M5GFX on its own SPI bus;
+#ifdef AWOK_CARDPUTER
+// M5Stack Cardputer v1.1 / ADV shared pin map. M5Cardputer auto-selects the
+// v1.1 GPIO keyboard or ADV TCA8418 I2C keyboard after M5GFX board detection.
+// The screen uses M5GFX on its own SPI bus;
 // global SPI is reserved for the microSD socket.
 constexpr int kSpiSck = 40;
 constexpr int kSpiMiso = 39;
@@ -112,7 +126,11 @@ constexpr int kGpsUart = 1;
 constexpr int kGpsRx = 1;  // optional Grove UART: GPS TX -> GPIO1
 constexpr int kGpsTx = 2;  // optional Grove UART: GPS RX <- GPIO2
 constexpr unsigned long kGpsBaud = 9600;
+#ifdef AWOK_CARDPUTER_ADV
+constexpr char kBoardLabel[] = "Cardputer ADV";
+#else
 constexpr char kBoardLabel[] = "Cardputer v1.1";
+#endif
 constexpr char kChipLabel[] = "ESP32-S3";
 constexpr bool kDualBand = false;
 #elif defined(AWOK_CLASSIC_CYD)
@@ -229,6 +247,33 @@ constexpr bool kDualBand = false;
 #else
 constexpr char kChipLabel[] = "ESP32-C5";
 constexpr bool kDualBand = true;
+#if defined(PANCAKE_DISPLAY)
+// Pancake C5 (ESP32-C5-DevKitC-1 + 3.5" ST7796): shared FSPI bus for TFT + SD,
+// FT6336 capacitive touch on I2C. Pins from ESP32_FlipSocial's Pancake profile
+// (User_Setup_marauder_pancake.h / configs.h).
+constexpr int kSpiSck = 23;
+constexpr int kSpiMiso = 4;
+constexpr int kSpiMosi = 24;
+constexpr int kDisplayCs = 5;
+constexpr int kDisplayDc = 3;
+constexpr int kDisplayReset = 2;
+constexpr char kBoardLabel[] = "Pancake C5";
+constexpr int kBacklight = 26;
+constexpr bool kBacklightOn = true;
+constexpr int kTouchCs = -1;  // FT6336 is I2C-only; no SPI chip select
+constexpr int kSdCs = 7;
+// Capacitive touch (also shared by the MAX17048 fuel gauge) on the I2C bus.
+constexpr int kI2cSda = 9;
+constexpr int kI2cScl = 10;
+constexpr int kTouchReset = 8;
+constexpr int kStatusLed = 27;  // single addressable RGB LED
+// Optional external GPS on free pins (shared GPS block below is scoped to the
+// non-Pancake C5 branch, so Pancake defines its own here).
+constexpr int kGpsUart = 1;
+constexpr int kGpsRx = 14;  // ESP RX <- GPS TX
+constexpr int kGpsTx = 13;  // ESP TX -> GPS RX
+constexpr unsigned long kGpsBaud = 115200;
+#else
 constexpr int kSpiSck = 6;
 #ifdef AWOK_LILYGO_T_DONGLE_C5_BRIDGE
 // LILYGO T-Dongle-C5 SD shares the display SPI clock, but reverses the
@@ -281,7 +326,9 @@ constexpr bool kBacklightOn = true;
 constexpr int kTouchCs = 3;
 #endif
 constexpr int kSdCs = 10;
+#endif  // AWOK_LILYGO_T_DONGLE_C5_BRIDGE
 
+#ifndef AWOK_LILYGO_T_DONGLE_C5_BRIDGE
 constexpr int kGpsUart = 1;
 #if defined(AWOK_NM_CYD_C5)
 constexpr int kGpsRx = 4;   // LP-UART RX <- GPS TX
@@ -292,8 +339,9 @@ constexpr int kGpsRx = 14;  // ESP RX <- GPS TX
 constexpr int kGpsTx = 13;  // ESP TX -> GPS RX
 constexpr unsigned long kGpsBaud = 115200;  // confirmed on Touch and Mini
 #endif
-#endif
-#endif
+#endif  // AWOK_LILYGO_T_DONGLE_C5_BRIDGE
+#endif  // PANCAKE_DISPLAY
+#endif  // AWOK_CARDPUTER / AWOK_CLASSIC_CYD
 // Disabled until a board-specific voltage divider is verified.
 constexpr int kBatteryAdc = -1;
 constexpr float kBatteryDivider = 2.0f;

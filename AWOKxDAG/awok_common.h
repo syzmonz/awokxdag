@@ -80,14 +80,42 @@ bool radiosCoexist = false;
 #else
 bool radiosCoexist = true;
 #endif
+#ifdef PANCAKE_DISPLAY
+#include "pancake_display.h"    // native 320x480 ST7796 buffer (UI scaled via scaleX/scaleY)
+#include "pancake_touch.h"      // FT6336 capacitive controller (I2C)
+#else
 #include "touch_display.h"     // buffered ILI9341 wrapper (kills refresh flicker)
-#include "boot_screen_data.h"  // 240x320 Touch splash; unused on the Mini
+#endif
+#include "boot_screen_data.h"  // 240x320 splash (Touch; centered on Pancake); unused on the Mini
 #endif
 
+// The UI is authored in a 240x320 design grid. On boards whose panel matches
+// that (Dual C5 Touch, classic ESP32) the scale helpers fold to the identity,
+// so layout geometry (positions and sizes) is unchanged from before the port.
+// Pancake's ST7796 is a true 320x480 panel: kScreenWidth/kScreenHeight below
+// become 320/480 and every layout coordinate is scaled through scaleX()/
+// scaleY(), so the UI is laid out and rendered natively at full resolution (no
+// image scaling, crisp text). Width-aware text (charsForWidth/drawWrappedText,
+// e.g. Wi-Fi Audit) additionally uses the extra width on Pancake.
+constexpr int kDesignWidth = 240;
+constexpr int kDesignHeight = 320;
+#ifdef PANCAKE_DISPLAY
+constexpr int kScreenWidth = 320;
+constexpr int kScreenHeight = 480;
+#else
 constexpr int kScreenWidth = 240;
 constexpr int kScreenHeight = 320;
-constexpr int kHeaderHeight = 42;
-constexpr int kFooterTop = 278;
+#endif
+// Scale a design-grid X/width or Y/height to the actual panel. constexpr, so on
+// a 240x320 panel these fold to the input value (identity -> no regression).
+constexpr int scaleX(int v) { return v * kScreenWidth / kDesignWidth; }
+constexpr int scaleY(int v) { return v * kScreenHeight / kDesignHeight; }
+// Design-grid metrics (touch handling works in design space; see readTouch).
+constexpr int kHeaderHeightDesign = 42;
+constexpr int kFooterTopDesign = 278;
+// Physical metrics used by drawing code.
+constexpr int kHeaderHeight = scaleY(kHeaderHeightDesign);
+constexpr int kFooterTop = scaleY(kFooterTopDesign);
 // Classic ESP32 has a much smaller statically addressable DRAM segment and no
 // verified PSRAM on these display pins. Keep bounded tables within its budget.
 constexpr int kResultCapacity = AwokPins::kDualBand ? 64 : 32;
@@ -132,7 +160,13 @@ constexpr uint8_t kDeauthHopChannels[] = {
 constexpr int kDeauthHopChannelCount =
     static_cast<int>(sizeof(kDeauthHopChannels) / sizeof(kDeauthHopChannels[0]));
 constexpr int kMaxDeauthTargets = 8;
-constexpr char kVersion[] = "1.7.8-pre.9";
+constexpr char kVersion[] = "1.7.9-syz.1";
+#ifndef AWOK_BUILD_ID
+#define AWOK_BUILD_ID manual
+#endif
+#define AWOK_BUILD_ID_STRINGIFY(value) #value
+#define AWOK_BUILD_ID_STRING(value) AWOK_BUILD_ID_STRINGIFY(value)
+constexpr char kBuildId[] = AWOK_BUILD_ID_STRING(AWOK_BUILD_ID);
 constexpr char kAuthor[] = "dag nazty";
 constexpr uint32_t kHandshakeRedrawMs = 500;
 constexpr uint32_t kHandshakePulseMs = 2000;
@@ -532,7 +566,8 @@ enum class View {
   kGearSniff,
   kReconCapture,
   kDeviceId,
-  kBleId
+  kBleId,
+  kApDoppelganger
 };
 
 // ---- Link Mode (ESP-NOW pairing of two AxD units) -----------------------
@@ -588,7 +623,7 @@ struct LinkQueueItem {
 constexpr uint32_t kFleetInviteIntervalMs = 400;   // coordinator invite cadence
 constexpr uint32_t kFleetRosterIntervalMs = 1000;  // coordinator roster cadence
 constexpr uint32_t kFleetMemberTimeoutMs = 15000;  // drop a silent member (15s resilience)
-// Per-worker outbound row ring. Each slot is a full FleetWardriveRow (~76 B).
+// Per-worker outbound row ring. Each slot is a full FleetWardriveRow (~88 B).
 // Deep enough to absorb multi-worker bursts without dropping rows over radio.
 constexpr int kFleetRowRingSlots = AwokPins::kDualBand ? 96 : 16;
 
@@ -597,6 +632,7 @@ constexpr int kFleetRowRingSlots = AwokPins::kDualBand ? 96 : 16;
 struct FleetMember {
   uint8_t mac[6] = {0};
   uint8_t caps = 0;
+  uint32_t senderRunId = 0;  // changes only when this member rejoins after reboot
   uint32_t lastSeenMs = 0;  // coordinator: last FleetJoin/row heard
   uint32_t rows = 0;        // rows contributed (coordinator view)
   uint32_t ackSeq = 0;      // highest row seq stored from this member
@@ -786,16 +822,20 @@ struct BleHit {
   char name[24];
 };
 
-// Time-multiplexed dual-radio scheduling. The C5 cannot keep Wi-Fi and the
-// BLE controller DMA-resident at once, so dual-radio views alternate windows;
-// each view fills a RadioScheduler and drives it from its update loop.
+// Time-multiplexed dual-radio scanning. The scheduler attempts to keep both
+// controllers resident on every Wi-Fi/BLE capable profile and alternates their
+// scans. A board without enough internal memory runs the view Wi-Fi-only.
 enum class RadioPhase : uint8_t { kWifi, kBle };
 
 struct RadioScheduler {
   bool active = false;
   bool bleAvailable = false;    // false => permanent Wi-Fi-only session
+  bool bleInitFailed = false;
+  bool bleScanning = false;
   RadioPhase phase = RadioPhase::kWifi;
   uint32_t phaseStartMs = 0;
+  uint32_t lastBleStartAttemptMs = 0;
+  uint16_t bleStartFailures = 0;
   uint32_t wifiWindowMs = 8000;   // Wi-Fi window length / safety cap
   uint32_t bleWindowMs = 6000;
   // Views that do a discrete Wi-Fi scan (wardrive) set this true when the scan
@@ -1003,6 +1043,9 @@ void updateBleId();
 void bleIdTouch(int x);
 uint16_t bleClusterFor(const char* addr);
 void logMemory(const char* stage);
+const char* resetReasonLabel(esp_reset_reason_t reason);
+bool handleDeviceHealthSerial();
+const char* gpsReceptionLabel();
 void showRadioError(const char* message);
 void shutdownWifi();
 bool stopActiveTools();
@@ -1058,6 +1101,12 @@ void updateWifi6Intel();
 void drawWifi6Intel();
 bool exportWifi6IntelToSd();
 void wifi6ProcessHit(const Wifi6Hit& hit);
+
+void startApDoppelganger();
+void stopApDoppelganger();
+void updateApDoppelganger();
+void drawApDoppelganger();
+void resetApDoppelganger();
 
 extern int deauthForensicsPage;
 int deauthForensicsPageCount();

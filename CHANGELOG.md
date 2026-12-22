@@ -7,6 +7,19 @@ All notable changes to AxD are documented here. This project follows
 
 ## Please read this repo's documentation at [BattInfo.MD](BattInfo.md)
 
+## [1.7.9-syz.1] - 2026-12-22
+
+Unofficial fork by syzmonz. Not affiliated with or endorsed by dagnazty.
+Rebased on upstream 1.7.9. This build targets AWOK Dual C5 Touch only.
+Pulls in upstream AP Doppelganger, the WiGLE wardrive reliability rework,
+the design-coordinate scaling and build-system rewrite, and the Pancake and
+Cardputer ports (not built here). Fork-only additions retained on top of
+upstream: battery estimator, per-tool telemetry, BLE result streaming, fleet
+battery, stale-telemetry fix, two-page settings, and the fork graphical views
+(wardrive map, recon capture, device and BLE id, deauth rate, gear sniff,
+rogue guard).
+
+
 ## [1.7.5-syz.1] - 2026-09-25
 
 Unofficial fork by syzmonz. Not affiliated with or endorsed by dagnazty.

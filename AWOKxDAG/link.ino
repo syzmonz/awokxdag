@@ -21,6 +21,7 @@ static std::atomic<uint32_t> linkFileWaitingToken{0};
 // Channel the split scanner is currently dwelling on (reported in TELEM). Local
 // to this tab; every link.ino function is defined after it.
 static uint8_t linkScanChannel = 0;
+static bool splitWardriveStopped = false;  // last Split run stays visible until restart or Setup
 #ifdef AWOK_HEADLESS
 static AxdWardriveStatusMsg bridgeWardriveStatus;
 static portMUX_TYPE bridgeWardriveStatusMux = portMUX_INITIALIZER_UNLOCKED;
@@ -124,11 +125,14 @@ void onLinkRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
   if (type == kLinkMsgFleetRoster && len == static_cast<int>(sizeof(FleetRoster))) {
     FleetRoster candidate;
     memcpy(&candidate, data, sizeof(candidate));
+    if (candidate.version != kFleetProtoVersion) return;
     if (!fleetActive || fleetCoordinator) return;
     if (candidate.sessionId != fleetSessionId || candidate.memberCount == 0 ||
         candidate.memberCount > kFleetMaxNodes ||
         candidate.coordIndex >= candidate.memberCount)
       return;
+    if (!info || !info->src_addr ||
+        memcmp(info->src_addr, fleetCoordinatorMac, 6) != 0) return;
     if (memcmp(candidate.members[candidate.coordIndex].mac,
                fleetCoordinatorMac, 6) != 0)
       return;
@@ -139,11 +143,11 @@ void onLinkRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
   // Fleet wardrive rows (workers -> coordinator) and their ACKs.
   if (type == kLinkMsgFleetWardriveRow &&
       len == static_cast<int>(sizeof(FleetWardriveRow))) {
-    if (fleetCoordinator) fleetOnRowFrame(data);
+    if (fleetCoordinator && info) fleetOnRowFrame(data, info->src_addr);
     return;
   }
   if (type == kLinkMsgFleetAck && len == static_cast<int>(sizeof(FleetAck))) {
-    fleetOnAckFrame(data);
+    if (info) fleetOnAckFrame(data, info->src_addr);
     return;
   }
   if (type == kLinkMsgFleetHuntObservation &&
@@ -313,19 +317,24 @@ bool linkEnsureEspNow() {
 // by the aggregator in updateLink). Ack lets a worker retransmit only new rows.
 static ToolQueue<FleetWardriveRow, kFleetRowRingSlots> fleetRowRing;
 
-void fleetOnRowFrame(const uint8_t* data) {
+void fleetOnRowFrame(const uint8_t* data, const uint8_t* sender) {
   const uint32_t generation = fleetRowRing.generation();
-  if (!generation) return;
+  if (!generation || !sender) return;
   FleetWardriveRow row;
   memcpy(&row, data, sizeof(row));
+  if (row.version != kFleetProtoVersion || memcmp(row.src, sender, 6) != 0) return;
   fleetRowRing.push(row, generation);  // full: worker retransmits
 }
 
-void fleetOnAckFrame(const uint8_t* data) {
+void fleetOnAckFrame(const uint8_t* data, const uint8_t* sender) {
+  if (!sender || memcmp(sender, fleetCoordinatorMac, 6) != 0) return;
   FleetAck a;
   memcpy(&a, data, sizeof(a));
-  if (a.sessionId != fleetSessionId) return;
+  if (a.version != kFleetProtoVersion || a.sessionId != fleetSessionId ||
+      a.driveEpoch != fleetDriveEpoch ||
+      a.senderRunId != fleetSenderRunId) return;
   if (memcmp(a.targetMac, linkSelfMac, 6) != 0) return;
+  if (a.seq > fleetRowSeq) return;
   if (a.seq > fleetAckedSeq) fleetAckedSeq = a.seq;
 }
 
@@ -392,6 +401,7 @@ void fleetBroadcastRoster() {
   if (!fleetCoordinator || !linkEspNowReady) return;
   FleetRoster r;
   r.sessionId = fleetSessionId;
+  r.driveEpoch = fleetDriveEpoch;
   r.code = fleetCode;
   r.memberCount = static_cast<uint8_t>(fleetMemberCount);
   r.bleNodeIndex = fleetBleNodeIndex < 0 ? 0xFF : static_cast<uint8_t>(fleetBleNodeIndex);
@@ -414,6 +424,7 @@ void fleetBroadcastInvite() {
   if (!fleetCoordinator || !linkEspNowReady) return;
   LinkPacket p;
   linkFillCommon(p, kLinkMsgFleetInvite);
+  p.version = kFleetProtoVersion;
   p.sessionId = fleetSessionId;
   p.code = fleetCode;
   p.masterMillis = millis();  // members align their rendezvous window to this
@@ -435,6 +446,8 @@ void fleetStartCoordinator() {
   fleetCoordinator = true;
   memcpy(fleetCoordinatorMac, linkSelfMac, 6);
   fleetSessionId = esp_random();
+  fleetDriveEpoch = 0;
+  fleetSenderRunId = 0;
   fleetCode = static_cast<uint16_t>(esp_random() % 10000);
   fleetMemberCount = 1;
   memcpy(fleetMembers[0].mac, linkSelfMac, 6);
@@ -463,6 +476,8 @@ void fleetJoinFromInvite(const LinkPacket& p) {
   fleetActive = true;
   fleetCoordinator = false;
   fleetSessionId = p.sessionId;
+  fleetDriveEpoch = 0;
+  do { fleetSenderRunId = esp_random(); } while (!fleetSenderRunId);
   fleetCode = p.code;
   memcpy(fleetCoordinatorMac, p.srcMac, 6);
   fleetRowSeq = 0;
@@ -478,13 +493,16 @@ void fleetJoinFromInvite(const LinkPacket& p) {
 void fleetSendJoin() {
   LinkPacket j;
   linkFillCommon(j, kLinkMsgFleetJoin);
+  j.version = kFleetProtoVersion;
   j.sessionId = fleetSessionId;
+  j.masterMillis = fleetSenderRunId;
+  j.networks = fleetAckedSeq;
   j.flags = fleetLocalCaps();
   esp_now_send(kLinkBroadcastAddr, reinterpret_cast<uint8_t*>(&j), sizeof(j));
 }
 
 void fleetCoordHandleJoin(const LinkPacket& p) {
-  if (!fleetCoordinator || p.sessionId != fleetSessionId) return;
+  if (!fleetCoordinator || p.sessionId != fleetSessionId || !p.masterMillis) return;
   int idx = fleetIndexOfMac(p.srcMac);
   bool rosterChanged = false;
   if (idx < 0) {
@@ -492,9 +510,15 @@ void fleetCoordHandleJoin(const LinkPacket& p) {
     idx = fleetMemberCount++;
     memcpy(fleetMembers[idx].mac, p.srcMac, 6);
     fleetMembers[idx].rows = 0;
-    fleetMembers[idx].ackSeq = 0;
+    fleetMembers[idx].ackSeq = p.networks;
+    fleetMembers[idx].senderRunId = p.masterMillis;
     rosterChanged = true;
     Serial.printf("[fleet] member %d joined\n", idx);
+  } else if (fleetMembers[idx].senderRunId != p.masterMillis) {
+    fleetMembers[idx].senderRunId = p.masterMillis;
+    fleetMembers[idx].ackSeq = p.networks;
+    fleetMembers[idx].rows = 0;
+    Serial.printf("[fleet] member %d restarted; ACK reset\n", idx);
   }
   if (fleetMembers[idx].caps != p.flags) {
     fleetMembers[idx].caps = p.flags;
@@ -510,12 +534,28 @@ void fleetCoordHandleJoin(const LinkPacket& p) {
   }
 }
 
+// A changed epoch ends a missed previous drive before its queue is reused.
+// Every Go/Stop increments the epoch, so delayed old rosters cannot roll back
+// the worker's state or make an old ACK apply to a new row.
+bool fleetAdoptDriveEpoch(uint32_t nextEpoch) {
+  if (fleetDriveEpoch && int32_t(nextEpoch - fleetDriveEpoch) < 0) return false;
+  if (nextEpoch != fleetDriveEpoch) {
+    if (linkWardriveActive) fleetStopLocal();
+    fleetDriveEpoch = nextEpoch;
+    fleetRowSeq = 0;
+    fleetAckedSeq = 0;
+  }
+  return true;
+}
+
 // A worker only accepts rosters from the coordinator/session it deliberately
 // joined. Coordinators never consume a received roster: Start is an explicit
 // authority choice, not an election, so another chip cannot demote it.
 void fleetApplyRoster(const FleetRoster& r) {
   if (!fleetActive || fleetCoordinator) return;
+  if (r.version != kFleetProtoVersion) return;
   if (r.sessionId != fleetSessionId) return;
+  if (r.wardriveOn && (!r.driveEpoch || !(r.driveEpoch & 1U))) return;
   if (r.memberCount == 0 || r.memberCount > kFleetMaxNodes) return;
   if (r.coordIndex >= r.memberCount) return;
   if (memcmp(r.members[r.coordIndex].mac, fleetCoordinatorMac, 6) != 0) {
@@ -537,6 +577,7 @@ void fleetApplyRoster(const FleetRoster& r) {
     return;
   }
 
+  if (!fleetAdoptDriveEpoch(r.driveEpoch)) return;
   const bool wasBleNode = fleetImBleNode();
   fleetCode = r.code;
   fleetMemberCount = r.memberCount;
@@ -656,11 +697,22 @@ static ToolBuffer<FleetWardriveRow, kFleetRowRingSlots> fleetOutRing;
 static int fleetOutHead = 0;
 static int fleetOutTail = 0;
 
-void fleetQueueOutRow(const uint8_t* id, const String& name, uint8_t auth,
+bool fleetQueueOutRow(const uint8_t* id, const String& name, uint8_t auth,
                       uint8_t channel, int rssi, bool isBle) {
-  if (!fleetOutRing) return;
+  if (!fleetOutRing) return false;
+  const int next = (fleetOutHead + 1) % kFleetRowRingSlots;
+  if (next == fleetOutTail) {
+    ++fleetRowQueueDrops;
+    if ((fleetRowQueueDrops & (fleetRowQueueDrops - 1)) == 0)
+      Serial.printf("[fleet] worker ring full; skipped %lu sightings\n",
+                    (unsigned long)fleetRowQueueDrops);
+    return false;  // keep unacknowledged rows; a later sighting can retry
+  }
   FleetWardriveRow r;
   r.sessionId = fleetSessionId;
+  r.driveEpoch = fleetDriveEpoch;
+  r.senderRunId = fleetSenderRunId;
+  r.observedUtc = wardriveClockReady() ? uint32_t(gpsTimestampEpoch()) : 0;
   r.seq = ++fleetRowSeq;
   memcpy(r.src, linkSelfMac, 6);
   memcpy(r.id, id, 6);
@@ -674,11 +726,9 @@ void fleetQueueOutRow(const uint8_t* id, const String& name, uint8_t auth,
   r.lon = fix.valid ? fix.lon : NAN;
   r.alt = fix.valid ? fix.alt : 0;
   strncpy(r.name, name.c_str(), sizeof(r.name) - 1);
-  const int next = (fleetOutHead + 1) % kFleetRowRingSlots;
-  if (next == fleetOutTail)  // ring full: drop oldest unacked row
-    fleetOutTail = (fleetOutTail + 1) % kFleetRowRingSlots;
   fleetOutRing[fleetOutHead] = r;
   fleetOutHead = next;
+  return true;
 }
 
 // Worker: during a window, drop ACKed rows and (re)send a few unacked ones to
@@ -707,19 +757,19 @@ void fleetCoordDrainRows() {
   FleetWardriveRow r;
   while (drained < 32 && fleetRowRing.pop(r)) {
     ++drained;
-    if (r.sessionId != fleetSessionId) continue;
+    if (r.sessionId != fleetSessionId || r.driveEpoch != fleetDriveEpoch) continue;
     const int m = fleetIndexOfMac(r.src);
     if (m < 0) continue;
+    if (r.senderRunId != fleetMembers[m].senderRunId) continue;
     fleetMembers[m].lastSeenMs = millis();
-    if (!wardriveEmitPeerRow(r)) continue;  // retry after coordinator GPS fix
-    // If the worker reset its sequence (e.g. rebooted/rejoined), allow resync
-    if (r.seq < fleetMembers[m].ackSeq && r.seq <= 2) {
-      fleetMembers[m].ackSeq = r.seq;
-    } else if (r.seq > fleetMembers[m].ackSeq) {
-      fleetMembers[m].ackSeq = r.seq;
-    }
-    fleetMembers[m].rows++;
+    // A high-water ACK may only advance through contiguous rows. An earlier
+    // frame can be lost or arrive later; the worker will retransmit the gap.
+    if (r.seq != fleetMembers[m].ackSeq + 1) continue;
+    const uint32_t before = wardriveStats.rows;
+    if (!wardriveEmitPeerRow(r)) continue;
+    fleetMembers[m].ackSeq = r.seq;
     fleetMembers[m].battery = r.battery;
+    if (wardriveStats.rows > before) ++fleetMembers[m].rows;
   }
 }
 
@@ -755,6 +805,8 @@ void fleetSendAcks() {
     if (i == fleetCoordIndex) continue;
     FleetAck a;
     a.sessionId = fleetSessionId;
+    a.driveEpoch = fleetDriveEpoch;
+    a.senderRunId = fleetMembers[i].senderRunId;
     memcpy(a.targetMac, fleetMembers[i].mac, 6);
     a.seq = fleetMembers[i].ackSeq;
     esp_now_send(kLinkBroadcastAddr, reinterpret_cast<uint8_t*>(&a), sizeof(a));
@@ -766,9 +818,17 @@ void fleetSendAcks() {
 // on every member (the roster's wardriveOn flag makes joiners start too).
 void fleetStartWardrive() {
   if (!fleetActive) fleetStartCoordinator();
-  if (!fleetCoordinator) return;  // only the coordinator starts the fleet
+  if (!fleetCoordinator || fleetWardriveOn) return;
+  ++fleetDriveEpoch;  // odd epochs are running drives
+  for (int i = 0; i < fleetMemberCount; ++i) {
+    fleetMembers[i].ackSeq = 0;
+    fleetMembers[i].rows = 0;
+  }
+  fleetRowSeq = 0;
+  fleetAckedSeq = 0;
   startLinkWardrive();  // allocate our ring before asking workers to start
   fleetWardriveOn = linkWardriveActive;
+  if (!fleetWardriveOn) ++fleetDriveEpoch;  // failed Go becomes a stopped epoch
   fleetBroadcastRoster();
 }
 
@@ -808,25 +868,25 @@ void fleetStopLocal() {
 // Coordinator: stop the fleet wardrive but keep the session up (members stop via
 // the roster's wardriveOn flag). A second tap on Go restarts it.
 void fleetStopWardrive() {
-  if (!fleetCoordinator) return;
+  if (!fleetCoordinator || !fleetWardriveOn) return;
   fleetWardriveOn = false;
+  fleetStopLocal();  // drain and close rows under the running drive epoch
+  ++fleetDriveEpoch;  // even epochs are stopped; stale Go rosters are rejected
   fleetBroadcastRoster();
-  fleetStopLocal();
 }
 
 // Tear the whole fleet down on this node. If we are the coordinator, tell the
 // members to stop first. Leaves us back on the idle Link screen.
 void fleetLeave() {
-  if (fleetCoordinator && fleetWardriveOn) {
-    fleetWardriveOn = false;
-    fleetBroadcastRoster();  // members drop out of the drive
-  }
-  fleetStopLocal();
+  if (fleetCoordinator && fleetWardriveOn) fleetStopWardrive();
+  else fleetStopLocal();
   fleetActive = false;
   fleetListening = false;
   fleetCoordinator = false;
   memset(fleetCoordinatorMac, 0, sizeof(fleetCoordinatorMac));
   fleetWardriveOn = false;
+  fleetDriveEpoch = 0;
+  fleetSenderRunId = 0;
   fleetMemberCount = 0;
   fleetMyIndex = 0;
   fleetCoordIndex = 0;
@@ -841,15 +901,16 @@ void updateFleetBleNode(uint32_t now) {
   while (bleHitTail != bleHitHead) {
     const BleHit& hit = bleHitQueue[bleHitTail];
     uint8_t mac[6];
-    if ((!fleetCoordinator || gpsHasFix()) &&
+    if ((!fleetCoordinator || (wardriveHasUsableFix() && wardriveClockReady())) &&
         parseBssid(String(hit.addr), mac) &&
-        !wardriveMacSeen(mac)) {
-      wardriveAddMac(mac);
-      if (fleetCoordinator)
-        appendWardriveBleRow(String(hit.addr), String(hit.name), hit.rssi);
-      else
-        fleetQueueOutRow(mac, String(hit.name), 0, 0, hit.rssi, true);
-      ++wardriveBleCount;
+        !wardriveMacSeen(mac, true)) {
+      const bool accepted = fleetCoordinator
+          ? appendWardriveBleRow(String(hit.addr), String(hit.name), hit.rssi)
+          : fleetQueueOutRow(mac, String(hit.name), 0, 0, hit.rssi, true);
+      if (accepted) {
+        wardriveAddMac(mac, true);
+        ++wardriveBleCount;
+      }
     }
     bleHitTail = (bleHitTail + 1) % kBleHitQueueSlots;
   }
@@ -1020,7 +1081,9 @@ static bool linkWaitForFileReceiver(const LinkPacket& command) {
 
 void linkHandlePacket(const LinkQueueItem& item) {
   const LinkPacket& p = item.pkt;
-  if (p.magic != kLinkMagic || p.version != kLinkProtoVersion) return;
+  const bool fleetControl = p.type == kLinkMsgFleetInvite || p.type == kLinkMsgFleetJoin;
+  if (p.magic != kLinkMagic ||
+      p.version != (fleetControl ? kFleetProtoVersion : kLinkProtoVersion)) return;
   if (memcmp(p.srcMac, linkSelfMac, 6) == 0) return;  // ignore our own echo
 
   // Fleet Wardrive control frames (see link_protocol.h).
@@ -1239,6 +1302,13 @@ void linkStreamWifiResults() {
 
 void linkDispatchCommand(uint8_t op, uint8_t arg) {
   Serial.printf("[remote] command op=%u arg=%u\n", op, arg);
+  // The focused clock watch owns one RF channel. A new radio/file/selection
+  // command ends that capture before it can retune the receiver underneath it.
+  if (apDoppelgangerActive && op != kAxdCmdApDoppelganger &&
+      op != kAxdCmdStatus && op != kAxdCmdGps &&
+      op != kAxdCmdStopHome) {
+    stopApDoppelganger();
+  }
   switch (op) {
     // Recon
     case kAxdCmdWifiScan: startWifiScanContinuous(); break;
@@ -1288,7 +1358,10 @@ void linkDispatchCommand(uint8_t op, uint8_t arg) {
     case kAxdCmdDeauthForensics: startDeauthForensics(); break;
     // GPS / wardrive / misc
     case kAxdCmdWardriveStart: startWardrive(); break;
-    case kAxdCmdWardriveStop: stopWardrive(); drawHome(); break;
+    case kAxdCmdWardriveStop:
+      stopWardrive();
+      if (currentView == View::kWardrive) drawWardrive();
+      break;
     case kAxdCmdGps: drawGps(); break;
     case kAxdCmdLocator: startLocator(); break;
     case kAxdCmdStatus: drawStatus(); break;
@@ -1314,6 +1387,7 @@ void linkDispatchCommand(uint8_t op, uint8_t arg) {
     case kAxdCmdFleetHunt:
       if (selectedWifi.bssid.length()) startFleetHunt();
       break;
+    case kAxdCmdApDoppelganger: startApDoppelganger(); break;
     case kAxdCmdTopology: startTopologyMap(); break;
     // Fleet control (phone or on-device buttons)
     case kAxdCmdFleetStart: fleetStartWardrive(); break;
@@ -1599,18 +1673,22 @@ void linkIngestScan(int result) {
     uint8_t* bssid = WiFi.BSSID(i);
     if (!bssid) continue;
     if (((!fleetActive || fleetCoordinator) && !gpsHasFix()) ||
-        wardriveMacSeen(bssid)) continue;
-    wardriveAddMac(bssid);
+        wardriveMacSeen(bssid, false)) continue;
+    bool accepted = false;
     if (fleetActive && !fleetCoordinator) {
       // Worker: queue the row for the coordinator to merge (one CSV).
-      fleetQueueOutRow(bssid, WiFi.SSID(i), WiFi.encryptionType(i),
-                       WiFi.channel(i), WiFi.RSSI(i), false);
+      accepted = fleetQueueOutRow(bssid, WiFi.SSID(i), WiFi.encryptionType(i),
+                                  WiFi.channel(i), WiFi.RSSI(i), false);
     } else {
       // Coordinator/solo: write + stream directly.
-      appendWardriveRow(WiFi.BSSIDstr(i), WiFi.SSID(i), WiFi.encryptionType(i),
-                        WiFi.channel(i), WiFi.RSSI(i));
+      accepted = appendWardriveRow(WiFi.BSSIDstr(i), WiFi.SSID(i),
+                                   WiFi.encryptionType(i), WiFi.channel(i),
+                                   WiFi.RSSI(i));
     }
-    ++wardriveNetworks;
+    if (accepted) {
+      wardriveAddMac(bssid, false);
+      ++wardriveNetworks;
+    }
   }
 }
 
@@ -1621,11 +1699,13 @@ void startLinkWardrive() {
     return;
   }
   if (!fleetBeginRowBuffers()) return;
+  splitWardriveStopped = false;
   wardriveNetworks = 0;
   wardriveBleCount = 0;  // dedicated Fleet BLE nodes still scan below
   wardriveScans = 0;
   wardriveWifiScanRestarts = 0;
   wardriveBleQueueDrops.store(0, std::memory_order_relaxed);
+  fleetRowQueueDrops = 0;
   wardriveResetDedup();
   wardriveStartMs = millis();
   resetWardriveSessionStats(true);
@@ -1655,6 +1735,7 @@ void startLinkWardrive() {
 }
 
 void stopLinkWardrive() {
+  if (linkWardriveActive && !fleetActive) splitWardriveStopped = true;
   linkWardriveActive = false;
   linkInWindow = false;
   WiFi.scanDelete();
@@ -1846,13 +1927,13 @@ void drawFleetMenu() {
   display.fillScreen(kBackground);
   drawHeader("FLEET", linkEspNowReady ? "choose a role" : "ESP-NOW unavailable");
   display.setTextSize(1); display.setTextColor(ILI9341_WHITE, kBackground);
-  display.setCursor(8, 52); display.print("One coordinator owns the merged CSV.");
-  display.setCursor(8, 66); display.print("Workers share Wi-Fi / BLE scanning.");
+  display.setCursor(scaleX(8), scaleY(52)); display.print("One coordinator owns the merged CSV.");
+  display.setCursor(scaleX(8), scaleY(66)); display.print("Workers share Wi-Fi / BLE scanning.");
   drawSmallButton(8, 100, 224, 44, "Start as coordinator", kAccent);
   display.setTextColor(kMuted, kBackground);
-  display.setCursor(8, 152); display.print("Create a fleet and begin wardriving.");
+  display.setCursor(scaleX(8), scaleY(152)); display.print("Create a fleet and begin wardriving.");
   drawSmallButton(8, 184, 224, 44, "Join as worker", kAccent);
-  display.setCursor(8, 236); display.print("Wait for a coordinator to invite you.");
+  display.setCursor(scaleX(8), scaleY(236)); display.print("Wait for a coordinator to invite you.");
   drawSmallButton(4, 280, 112, 36, "Back", kMuted);
   drawSmallButton(124, 280, 112, 36, "Home", kAccent);
 }
@@ -1869,13 +1950,13 @@ void drawFleetStatus() {
   if (joining) {
     display.setTextSize(2);
     display.setTextColor(kWarn, kBackground);
-    display.setCursor(6, 60);
+    display.setCursor(scaleX(6), scaleY(60));
     display.print("LISTENING");
     display.setTextSize(1);
     display.setTextColor(ILI9341_WHITE, kBackground);
-    display.setCursor(6, 96);
+    display.setCursor(scaleX(6), scaleY(96));
     display.print("Waiting for a coordinator invite.");
-    display.setCursor(6, 108);
+    display.setCursor(scaleX(6), scaleY(108));
     display.print("Start a fleet on another chip.");
     drawFooter("Leave", "Home");
     return;
@@ -1886,22 +1967,22 @@ void drawFleetStatus() {
 #else
   display.setTextSize(1);
   display.setTextColor(kMuted, kBackground);
-  display.setCursor(6, 46);
+  display.setCursor(scaleX(6), scaleY(46));
   display.print("Code");
   display.setTextSize(2);
   display.setTextColor(kAccent, kBackground);
-  display.setCursor(6, 58);
+  display.setCursor(scaleX(6), scaleY(58));
   char code[8];
   snprintf(code, sizeof(code), "%04u", fleetCode);
   display.print(code);
 
   display.setTextSize(1);
   display.setTextColor(fleetWardriveOn ? kGood : kWarn, kBackground);
-  display.setCursor(120, 52);
+  display.setCursor(scaleX(120), scaleY(52));
   display.print(fleetWardriveOn ? (wardriveStorageState() == 3 ? "SD ERROR" :
                  fleetCoordinator && !gpsHasFix() ? "WAIT GPS" : "RUNNING") : "READY");
   display.setTextColor(ILI9341_WHITE, kBackground);
-  display.setCursor(120, 68);
+  display.setCursor(scaleX(120), scaleY(68));
   display.printf("Nodes: %d", fleetMemberCount);
 
   int y = 92;
@@ -1917,27 +1998,28 @@ void drawFleetStatus() {
   }
 
   display.setTextColor(kAccent, kBackground);
-  display.setCursor(6, y + 6);
+  display.setCursor(scaleX(6), scaleY(y + 6));
   display.printf("Agg: %lu wifi  %lu ble",
                  static_cast<unsigned long>(wardriveNetworks),
                  static_cast<unsigned long>(wardriveBleCount));
   display.setTextColor(ILI9341_WHITE, kBackground);
-  display.setCursor(6, 186); display.print(gpsTimestamp());
-  display.setCursor(6, 200);
+  display.setCursor(scaleX(6), scaleY(186)); display.print(gpsTimestamp());
+  display.setCursor(scaleX(6), scaleY(200));
   display.printf("%s %.2fkm %lu/min", wardriveElapsedText().c_str(), wardriveStats.distanceM / 1000.0,
                  (unsigned long)wardriveStats.perMinute());
-  display.setCursor(6, 214);
+  display.setCursor(scaleX(6), scaleY(214));
   display.printf("GPS %d sat | fix %u%% | %s", gpsSats(), wardriveStats.fixPercent(),
                  gpsHasFix() ? "LOCAL" : "NONE");
   display.setTextColor(wardriveStorageState() == 3 || wardriveStorageState() == 0 ? kBad : kGood, kBackground);
-  display.setCursor(6, 230); display.print(wardriveRecordingLabel());
-  display.setCursor(6, 244);
+  display.setCursor(scaleX(6), scaleY(230)); display.print(wardriveRecordingLabel());
+  display.setCursor(scaleX(6), scaleY(244));
   if (fleetCoordinator) display.printf("SD %lu rows | flushed %lu", (unsigned long)wardriveStats.rows, (unsigned long)wardriveStats.flushedRows);
   else display.print("Merged CSV lives on coordinator");
   const uint32_t bleDrops = wardriveBleQueueDrops.load(std::memory_order_relaxed);
-  display.setTextColor(bleDrops ? kWarn : kMuted, kBackground);
-  display.setCursor(6, 260);
-  if (bleDrops) display.printf("BLE queue drops %lu", (unsigned long)bleDrops);
+  display.setTextColor(bleDrops || fleetRowQueueDrops ? kWarn : kMuted, kBackground);
+  display.setCursor(scaleX(6), scaleY(260));
+  if (fleetRowQueueDrops) display.printf("Fleet ring full %lu", (unsigned long)fleetRowQueueDrops);
+  else if (bleDrops) display.printf("BLE queue drops %lu", (unsigned long)bleDrops);
   else display.print(gpsTimezoneLabel());
 #endif
 
@@ -1966,27 +2048,35 @@ void drawLinkWardrive() {
     return;
   }
 
+  if (splitWardriveStopped && wardriveStats.mode == 1 && wardriveStats.id) {
+    drawHeader("SPLIT WD", linkState == kLinkReady ? "stopped / paired" :
+                              "stopped / unpaired");
+    drawWardriveDashboardBody("Last run | ready to restart");
+    drawThreeButtonFooter("Start", "Setup", "Home");
+    return;
+  }
+
   // Not driving: pairing / idle screens.
   if (linkState == kLinkAwaitConfirm) {
     drawHeader("LINK", "confirm this code matches");
     display.setTextColor(kMuted, kBackground);
-    display.setCursor(6, 60);
+    display.setCursor(scaleX(6), scaleY(60));
     display.print("Both units should show the same");
-    display.setCursor(6, 72);
+    display.setCursor(scaleX(6), scaleY(72));
     display.print("4-digit code. Confirm on each.");
     display.setTextSize(4);
     display.setTextColor(kAccent, kBackground);
     char code[8];
     snprintf(code, sizeof(code), "%04u", linkCode);
-    display.setCursor(64, 110);
+    display.setCursor(scaleX(64), scaleY(110));
     display.print(code);
     display.setTextSize(1);
     display.setTextColor(linkConfirmedLocal ? kGood : kWarn, kBackground);
-    display.setCursor(6, 168);
+    display.setCursor(scaleX(6), scaleY(168));
     display.print(linkConfirmedLocal ? "Confirmed here; waiting for partner."
                                      : "Press Confirm when codes match.");
     display.setTextColor(kMuted, kBackground);
-    display.setCursor(6, 188);
+    display.setCursor(scaleX(6), scaleY(188));
     display.printf("You are the %s (lower MAC wins).",
                    linkRoleMaster ? "master" : "slave");
     drawSmallButton(4, 280, 112, 36, "Cancel", kMuted);
@@ -1998,18 +2088,18 @@ void drawLinkWardrive() {
     drawHeader("LINK", "searching for a partner");
     display.setTextSize(2);
     display.setTextColor(kWarn, kBackground);
-    display.setCursor(6, 60);
+    display.setCursor(scaleX(6), scaleY(60));
     display.print("PAIRING...");
     display.setTextSize(1);
     display.setTextColor(ILI9341_WHITE, kBackground);
-    display.setCursor(6, 96);
+    display.setCursor(scaleX(6), scaleY(96));
     display.print("Put the other unit into Pair too.");
-    display.setCursor(6, 110);
+    display.setCursor(scaleX(6), scaleY(110));
     display.print("Both broadcast on channel 1.");
     display.setTextColor(kMuted, kBackground);
-    display.setCursor(6, 134);
+    display.setCursor(scaleX(6), scaleY(134));
     display.print("A 4-digit code appears once they");
-    display.setCursor(6, 146);
+    display.setCursor(scaleX(6), scaleY(146));
     display.print("find each other.");
     drawSmallButton(4, 280, 232, 36, "Cancel pairing", kMuted);
     return;
@@ -2019,21 +2109,21 @@ void drawLinkWardrive() {
     drawHeader("LINK", "paired");
     display.setTextSize(2);
     display.setTextColor(kGood, kBackground);
-    display.setCursor(6, 56);
+    display.setCursor(scaleX(6), scaleY(56));
     display.print("PAIRED");
     display.setTextSize(1);
     display.setTextColor(ILI9341_WHITE, kBackground);
-    display.setCursor(6, 92);
+    display.setCursor(scaleX(6), scaleY(92));
     display.printf("Role: %s", linkRoleMaster ? "master" : "slave");
-    display.setCursor(6, 106);
+    display.setCursor(scaleX(6), scaleY(106));
     display.printf("Session: %lu", static_cast<unsigned long>(linkSessionId));
-    display.setCursor(6, 120);
+    display.setCursor(scaleX(6), scaleY(120));
     display.printf("My set: %d of %d channels", linkAssignedChannelCount(),
                    linkPlanCount());
     display.setTextColor(kMuted, kBackground);
-    display.setCursor(6, 144);
+    display.setCursor(scaleX(6), scaleY(144));
     display.print("Start launches the split wardrive.");
-    display.setCursor(6, 156);
+    display.setCursor(scaleX(6), scaleY(156));
     display.print("Each unit logs its own WiGLE CSV.");
     drawSmallButton(8, 216, 224, 44, "Start split wardrive", kAccent);
     drawSmallButton(4, 280, 112, 36, "Back", kMuted);
@@ -2044,13 +2134,13 @@ void drawLinkWardrive() {
   // kLinkOff — unpaired Split setup. Pairing remains separate from Fleet.
   drawHeader("SPLIT", linkEspNowReady ? "two boards / separate CSVs" : "ESP-NOW unavailable");
   display.setTextSize(1); display.setTextColor(ILI9341_WHITE, kBackground);
-  display.setCursor(8, 52); display.print("Pair two boards to divide Wi-Fi");
-  display.setCursor(8, 66); display.print("channels. Each board uses its GPS.");
+  display.setCursor(scaleX(8), scaleY(52)); display.print("Pair two boards to divide Wi-Fi");
+  display.setCursor(scaleX(8), scaleY(66)); display.print("channels. Each board uses its GPS.");
   drawSmallButton(8, 100, 224, 44, "Pair boards", kAccent);
   display.setTextColor(kMuted, kBackground);
-  display.setCursor(8, 152); display.print("Confirm the same code on both units.");
+  display.setCursor(scaleX(8), scaleY(152)); display.print("Confirm the same code on both units.");
   drawSmallButton(8, 184, 224, 44, "Wi-Fi only / unpaired", kAccent);
-  display.setCursor(8, 236); display.print("For Wi-Fi + BLE, choose Solo mode.");
+  display.setCursor(scaleX(8), scaleY(236)); display.print("For Wi-Fi + BLE, choose Solo mode.");
   drawSmallButton(4, 280, 112, 36, "Back", kMuted);
   drawSmallButton(124, 280, 112, 36, "Home", kAccent);
 }
@@ -2081,6 +2171,14 @@ void handleLinkWardriveTouch(int x, int y) {
   if (linkWardriveActive) {
     if (gpsMenuHit(x, y, 4, 284, 112, 30)) { stopLinkWardrive(); drawLinkWardrive(); }
     else if (gpsMenuHit(x, y, 124, 284, 112, 30)) { stopLinkWardrive(); drawHome(); }
+    return;
+  }
+  if (splitWardriveStopped && wardriveStats.mode == 1 && wardriveStats.id) {
+    if (gpsMenuHit(x, y, 4, 284, 72, 30)) startLinkWardrive();
+    else if (gpsMenuHit(x, y, 84, 284, 72, 30)) {
+      splitWardriveStopped = false;
+      drawLinkWardrive();
+    } else if (gpsMenuHit(x, y, 164, 284, 72, 30)) drawHome();
     return;
   }
   if (linkState == kLinkDiscovering) {
